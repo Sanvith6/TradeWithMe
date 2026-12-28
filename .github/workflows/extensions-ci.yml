@@ -1,0 +1,71 @@
+name: Extensions CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-lint:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: market_intel
+          POSTGRES_USER: trader
+          POSTGRES_PASSWORD: trader_dev_password
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd="pg_isready -U trader -d market_intel"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6380:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+
+    env:
+      DB_DSN: postgresql://trader:trader_dev_password@localhost:5433/market_intel
+      REDIS_URL: redis://localhost:6380/0
+      LIVE_EXECUTION_ENABLED: "false"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]" nse-xbrl "psycopg[binary]" fastmcp feedparser redis requests pandas yfinance python-dotenv
+
+      - name: Apply PostgreSQL schema
+        env:
+          PGPASSWORD: trader_dev_password
+        run: |
+          psql -h 127.0.0.1 -p 5433 -U trader -d market_intel -v ON_ERROR_STOP=1 -f extensions/schema.sql
+
+      - name: Ruff lint check
+        run: ruff check extensions/
+
+      - name: Pytest suite
+        run: PYTHONPATH=. pytest extensions/ -q
+
+      - name: Hygiene check (no /home/ paths or LIVE_EXECUTION_ENABLED=true)
+        run: |
+          ! git grep -n '/home/' -- extensions/ .agents/ .github/
+          ! git grep -n 'LIVE_EXECUTION_ENABLED=true' -- extensions/ .agents/ .env.example

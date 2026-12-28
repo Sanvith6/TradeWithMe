@@ -1,0 +1,30 @@
+# SkopaqTrader Extensions — Linux cron schedule (IST)
+# Install with: crontab -e
+# Replace /ABSOLUTE/PATH/TO/skopaqtrader with your clone path.
+
+CRON_TZ=Asia/Kolkata
+REPO_ROOT=/ABSOLUTE/PATH/TO/skopaqtrader
+VENV_PY=/ABSOLUTE/PATH/TO/skopaqtrader/.venv/bin/python
+DB_DSN=postgresql://trader:trader_dev_password@localhost:5433/market_intel
+
+# Pre-market brief & HITL proposal queue (08:30 AM IST, Mon-Fri)
+30 8 * * 1-5 $REPO_ROOT/extensions/run_scheduled_job.sh premarket
+
+# Operational watchdog (09:05 AM & 04:45 PM IST, Mon-Fri)
+5 9 * * 1-5 cd $REPO_ROOT && DB_DSN=$DB_DSN $VENV_PY extensions/watchdog.py >> $REPO_ROOT/logs/watchdog.log 2>&1
+45 16 * * 1-5 cd $REPO_ROOT && DB_DSN=$DB_DSN $VENV_PY extensions/watchdog.py >> $REPO_ROOT/logs/watchdog.log 2>&1
+
+# Expire unreviewed morning proposals (03:20 PM IST, Mon-Fri)
+20 15 * * 1-5 $REPO_ROOT/extensions/run_scheduled_job.sh expire
+
+# Post-market EOD reconciliation & reflections (04:00 PM IST, Mon-Fri)
+0 16 * * 1-5 $REPO_ROOT/extensions/run_scheduled_job.sh postmarket
+
+# Nightly PostgreSQL backup (04:30 PM IST, Mon-Fri)
+30 16 * * 1-5 $REPO_ROOT/extensions/backup_db.sh >> $REPO_ROOT/logs/backup_db.log 2>&1
+
+# Weekly attribution & drift report (05:00 PM IST, Fri)
+0 17 * * 5 cd $REPO_ROOT && DB_DSN=$DB_DSN $VENV_PY extensions/weekly_attribution.py --notify >> $REPO_ROOT/logs/weekly_attribution.log 2>&1
+
+# Weekly backup restore drill (10:00 AM IST, Sun)
+0 10 * * 0 $REPO_ROOT/extensions/verify_restore.sh >> $REPO_ROOT/logs/verify_restore.log 2>&1

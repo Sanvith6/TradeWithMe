@@ -1,0 +1,589 @@
+"""Daily read-only/paper research brief runner.
+
+Combines:
+  Step A: Optional catalyst_worker.py discovery/fetch cycle (--skip-crawl to skip)
+  Step B: Verified financials + fresh catalysts from data_mcp_server helpers
+  Step C: SkopaqTradingGraph.analyze() in strict read-only/paper mode
+  Step D: Timestamped Markdown report at reports/brief_YYYY-MM-DD.md
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import sys
+from datetime import datetime, timezone
+from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path
+from typing import Any, Optional
+
+from dotenv import load_dotenv
+
+# Ensure repo root is importable when invoked as `python extensions/run_daily_brief.py`
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from extensions.approval_cli import enqueue_proposal  # noqa: E402
+from extensions.backtest_wfa import (  # noqa: E402
+    Bar,
+    compute_momentum_score,
+    is_nsei_regime_bullish,
+)
+from extensions.catalyst_worker import (  # noqa: E402
+    DEFAULT_DB_DSN,
+    RunStats,
+    discover_candidates,
+    fetch_candidates,
+    persist_rows,
+)
+from extensions.data_mcp_server import (  # noqa: E402
+    get_fresh_catalysts,
+    get_past_lessons,
+    get_verified_financials,
+)
+from extensions.notifier import _deliver  # noqa: E402
+from extensions.paper_ledger import PaperLedger  # noqa: E402
+from extensions.regime_guard import get_current_regime  # noqa: E402
+
+REPORTS_DIR = REPO_ROOT / "reports"
+LLM_KEY_VARS = (
+    "OPENAI_API_KEY",
+    "GOOGLE_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "XAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "SKOPAQ_GOOGLE_API_KEY",
+    "SKOPAQ_ANTHROPIC_API_KEY",
+    "SKOPAQ_XAI_API_KEY",
+    "SKOPAQ_PERPLEXITY_API_KEY",
+    "SKOPAQ_OPENROUTER_API_KEY",
+)
+
+
+class ReadOnlyNullExecutor:
+    """Guardrail executor that raises if any order-execution method is invoked."""
+
+    async def execute_signal(self, *args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError(
+            "Order execution is strictly forbidden in run_daily_brief.py (read-only/paper mode)."
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        raise RuntimeError(
+            f"Forbidden executor attribute access '{name}' in read-only/paper mode."
+        )
+
+
+def has_llm_api_key() -> bool:
+    return any(os.environ.get(var, "").strip() for var in LLM_KEY_VARS)
+
+
+def _compute_symbol_technicals(symbol: str) -> dict[str, Any]:
+    """Compute EMA(20), ATR(14), 20d high/low from cached CSVs strictly in Decimal."""
+    hist_dir = REPO_ROOT / "data" / "historical"
+    candidates = sorted(hist_dir.glob(f"{symbol.upper()}_*.csv")) if hist_dir.exists() else []
+    if not candidates:
+        return {"available": False, "note": "No cached historical CSV found."}
+    import pandas as pd
+
+    df = pd.read_csv(candidates[-1], index_col=0, parse_dates=True)
+    if df is None or len(df) < 21:
+        return {"available": False, "note": "Insufficient cached history."}
+    q2 = Decimal("0.01")
+    closes = [Decimal(str(x)) for x in df["Close"].tail(30)]
+    highs = [Decimal(str(x)) for x in df["High"].tail(20)]
+    lows = [Decimal(str(x)) for x in df["Low"].tail(20)]
+    alpha = Decimal("2") / Decimal("21")
+    ema = closes[0]
+    for c in closes[1:]:
+        ema = (c * alpha) + (ema * (Decimal("1") - alpha))
+    trs: list[Decimal] = []
+    for i in range(len(df) - 14, len(df)):
+        h = Decimal(str(df["High"].iloc[i]))
+        lo = Decimal(str(df["Low"].iloc[i]))
+        pc = Decimal(str(df["Close"].iloc[i - 1]))
+        trs.append(max(h - lo, abs(h - pc), abs(lo - pc)))
+    atr = sum(trs, Decimal("0")) / Decimal(len(trs))
+    hist_bars = [
+        Bar(
+            trade_date=idx.date() if hasattr(idx, "date") else datetime.now(timezone.utc).date(),
+            open=Decimal(str(row["Open"])),
+            high=Decimal(str(row["High"])),
+            low=Decimal(str(row["Low"])),
+            close=Decimal(str(row["Close"])),
+            volume=int(row["Volume"]) if pd.notna(row["Volume"]) else 0,
+        )
+        for idx, row in df.tail(140).iterrows()
+    ]
+    mom_score = compute_momentum_score(hist_bars, lookback_days=63)
+    return {
+        "available": True,
+        "last_close": str(closes[-1].quantize(q2, rounding=ROUND_HALF_UP)),
+        "ema_20": str(ema.quantize(q2, rounding=ROUND_HALF_UP)),
+        "atr_14": str(atr.quantize(q2, rounding=ROUND_HALF_UP)),
+        "high_20d": str(max(highs).quantize(q2, rounding=ROUND_HALF_UP)),
+        "low_20d": str(min(lows).quantize(q2, rounding=ROUND_HALF_UP)),
+        "momentum_score_63d": str(mom_score) if mom_score is not None else None,
+        "source_csv": candidates[-1].name,
+    }
+
+
+def _compute_nsei_regime_status() -> dict[str, Any]:
+    hist_dir = REPO_ROOT / "data" / "historical"
+    candidates = sorted(hist_dir.glob("NSEI_*.csv")) if hist_dir.exists() else []
+    if not candidates:
+        return {"available": False, "bullish_sma200": None}
+    import pandas as pd
+
+    df = pd.read_csv(candidates[-1], index_col=0, parse_dates=True)
+    col = "Adj Close" if "Adj Close" in df.columns else "Close"
+    closes = [Decimal(str(x)) for x in df[col].dropna().tail(220)]
+    return {
+        "available": True,
+        "last_close": str(closes[-1].quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
+        "bullish_sma200": is_nsei_regime_bullish(closes, sma_period=200),
+    }
+
+
+def write_antigravity_context_packet(
+    *,
+    trade_date: str,
+    symbols: list[str],
+    financials_by_sym: dict[str, Any],
+    catalysts_by_sym: dict[str, Any],
+    lessons_by_sym: dict[str, Any],
+    technicals_by_sym: dict[str, Any],
+    vix_info: dict[str, Any],
+    reports_dir: Optional[Path] = None,
+) -> Path:
+    """Write deterministic context packet JSON for Antigravity reasoning."""
+    rdir = reports_dir or REPORTS_DIR
+    rdir.mkdir(parents=True, exist_ok=True)
+    out_path = rdir / f"context_packet_{trade_date}.json"
+    packet = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "trade_date": trade_date,
+        "brain": "antigravity",
+        "mode": "PAPER / HITL",
+        "vix_regime": vix_info,
+        "symbols": {
+            sym: {
+                "financials": financials_by_sym.get(sym, {}),
+                "catalysts": catalysts_by_sym.get(sym, {}),
+                "past_lessons": lessons_by_sym.get(sym, {}),
+                "technicals": technicals_by_sym.get(sym, {}),
+            }
+            for sym in symbols
+        },
+    }
+    out_path.write_text(json.dumps(packet, indent=2, default=str), encoding="utf-8")
+    return out_path
+
+
+def build_upstream_config(config: Any) -> dict[str, Any]:
+    """Build upstream TradingAgentsGraph config matching skopaq.cli.main._build_upstream_config."""
+    from skopaq.llm import bridge_env_vars, build_llm_map
+    from skopaq.llm.model_tier import GEMINI_FLASH
+
+    bridge_env_vars(config)
+
+    is_crypto = getattr(config, "asset_class", "equity") == "crypto"
+    upstream: dict[str, Any] = {
+        "results_dir": str(REPO_ROOT / "results"),
+        "data_cache_dir": str(REPO_ROOT / ".cache" / "data"),
+        "llm_provider": "google",
+        "deep_think_llm": GEMINI_FLASH,
+        "quick_think_llm": GEMINI_FLASH,
+        "backend_url": None,
+        "max_debate_rounds": getattr(config, "max_debate_rounds", 1),
+        "max_risk_discuss_rounds": getattr(config, "max_risk_discuss_rounds", 1),
+        "google_thinking_level": getattr(config, "google_thinking_level", None) or None,
+        "max_recur_limit": 100,
+        "asset_class": getattr(config, "asset_class", "equity"),
+        "data_vendors": {
+            "core_stock_apis": "yfinance" if is_crypto else "indstocks,yfinance",
+            "technical_indicators": "yfinance",
+            "fundamental_data": "yfinance",
+            "news_data": "yfinance",
+        },
+        "yfinance_symbol_suffix": "" if is_crypto else ".NS",
+    }
+
+    try:
+        upstream["llm_map"] = build_llm_map(upstream)
+    except Exception:
+        pass
+    return upstream
+
+
+async def run_analysis_readonly(symbol: str, trade_date: str) -> dict[str, Any]:
+    """Invoke SkopaqTradingGraph.analyze() strictly in read-only/paper mode."""
+    from skopaq.config import SkopaqConfig
+    from skopaq.graph.skopaq_graph import SkopaqTradingGraph
+
+    config = SkopaqConfig()
+    trading_mode = str(getattr(config, "trading_mode", "paper")).lower()
+    assert trading_mode == "paper", (
+        f"Refusing to run daily brief outside paper mode (SKOPAQ_TRADING_MODE={trading_mode!r})"
+    )
+
+    if not has_llm_api_key():
+        return {
+            "status": "SKIPPED_NO_LLM_KEY",
+            "bull_case": (
+                "Multi-agent analysis skipped because no LLM API key is configured in `.env`. "
+                "Add one of `GOOGLE_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, "
+                "`XAI_API_KEY`, or `OPENROUTER_API_KEY` (or their `SKOPAQ_` equivalents) to run."
+            ),
+            "bear_case": "Multi-agent analysis skipped (no LLM API key configured in `.env`).",
+            "signal": "HOLD (paper-only; analysis not executed)",
+            "invalidation": "N/A — pending LLM analysis run",
+            "duration_seconds": 0.0,
+            "error": "No LLM API key configured in .env",
+        }
+
+    executor = ReadOnlyNullExecutor()
+    assert not hasattr(executor, "order_router"), "Live order adapter must not be attached."
+    upstream_config = build_upstream_config(config)
+
+    graph = SkopaqTradingGraph(
+        upstream_config=upstream_config,
+        executor=executor,  # type: ignore[arg-type]
+        debug=False,
+        memory_store=None,
+    )
+    result = await graph.analyze(symbol=symbol, trade_date=trade_date)
+
+    # Assert execution was never triggered
+    assert result.execution is None, "Read-only analyze() must never return an execution."
+
+    if result.error:
+        return {
+            "status": "ERROR",
+            "bull_case": f"Analysis failed: {result.error}",
+            "bear_case": f"Analysis failed: {result.error}",
+            "signal": "HOLD (paper-only; analysis error)",
+            "invalidation": "N/A",
+            "duration_seconds": result.duration_seconds,
+            "error": result.error,
+        }
+
+    state = result.agent_state or {}
+    debate = state.get("investment_debate_state") or {}
+    bull_case = (
+        str(debate.get("bull_history") or "").strip()
+        or str(state.get("fundamentals_report") or "").strip()
+        or "No explicit bull-case narrative returned."
+    )
+    bear_case = (
+        str(debate.get("bear_history") or "").strip()
+        or str(state.get("sentiment_report") or "").strip()
+        or "No explicit bear-case narrative returned."
+    )
+
+    sig = result.signal
+    if sig is not None:
+        stop_loss = getattr(sig, "stop_loss", None)
+        entry_price = getattr(sig, "entry_price", None)
+        target_price = getattr(sig, "target", None) or getattr(sig, "target_price", None)
+        signal_str = f"{sig.action} (confidence={sig.confidence}%, paper-only)"
+        invalidation_str = str(stop_loss) if stop_loss is not None else "Not specified by agent"
+        signal_action = str(sig.action).upper()
+    else:
+        entry_price = None
+        stop_loss = None
+        target_price = None
+        signal_action = "HOLD"
+        signal_str = f"HOLD (paper-only; raw={result.raw_decision[:160]})"
+        invalidation_str = "Not specified"
+
+    return {
+        "status": "OK",
+        "bull_case": bull_case[:2500],
+        "bear_case": bear_case[:2500],
+        "signal": signal_str,
+        "signal_action": signal_action,
+        "entry_price": entry_price,
+        "stop_loss": stop_loss,
+        "target_price": target_price,
+        "invalidation": invalidation_str,
+        "duration_seconds": result.duration_seconds,
+        "error": None,
+    }
+
+
+def render_symbol_section(
+    symbol: str,
+    financials: dict[str, Any],
+    catalysts: dict[str, Any],
+    analysis: dict[str, Any],
+) -> str:
+    lines: list[str] = [f"## {symbol}", ""]
+
+    # 1. Verified XBRL Financials table
+    lines.append("### 1. Verified XBRL Financials (INR Crores)")
+    lines.append("")
+    records = financials.get("records") or []
+    growth = financials.get("growth_metrics") or {}
+    if records:
+        lines.append(
+            "| Period End | Revenue (Cr) | PAT (Cr) | EBITDA (Cr) | D/E Ratio | Source File |"
+        )
+        lines.append("|---|---:|---:|---:|---:|---|")
+        for r in records:
+            lines.append(
+                f"| {r.get('period_end')} | {r.get('revenue_cr') or 'N/A'} | "
+                f"{r.get('pat_cr') or 'N/A'} | {r.get('ebitda_cr') or 'N/A'} | "
+                f"{r.get('debt_equity_ratio') or 'N/A'} | `{r.get('source_file')}` |"
+            )
+    else:
+        lines.append("_No verified XBRL filings found in `quarterly_financials`._")
+    lines.append("")
+    lines.append(
+        "**Growth Metrics:** "
+        f"Revenue QoQ: `{growth.get('revenue_qoq_pct') or 'N/A'}%` | "
+        f"PAT QoQ: `{growth.get('pat_qoq_pct') or 'N/A'}%` | "
+        f"Revenue YoY: `{growth.get('revenue_yoy_pct') or 'N/A'}%` | "
+        f"PAT YoY: `{growth.get('pat_yoy_pct') or 'N/A'}%`"
+    )
+    warnings = financials.get("warnings") or []
+    if warnings:
+        lines.append("")
+        lines.append("**Data Warnings:**")
+        for w in warnings:
+            lines.append(f"- {w}")
+    lines.append("")
+
+    # 2. Fresh Catalysts
+    lines.append("### 2. Fresh Catalysts")
+    lines.append("")
+    items = catalysts.get("items") or []
+    if items:
+        for idx, item in enumerate(items, 1):
+            title = item.get("title") or "Untitled"
+            url = item.get("url") or ""
+            source = item.get("source") or "unknown"
+            published_at = item.get("published_at") or "N/A"
+            fetched_at = item.get("fetched_at") or "N/A"
+            lines.append(
+                f"{idx}. **{title}** — [{source}]({url})  \n"
+                f"   Published (UTC): `{published_at}` | Fetched (UTC): `{fetched_at}`"
+            )
+    else:
+        lines.append("_No fresh catalysts found within the lookback window._")
+    lines.append("")
+
+    # 3. Multi-Agent Bull Case vs. Bear Case synthesis
+    lines.append("### 3. Multi-Agent Bull Case vs. Bear Case")
+    lines.append("")
+    lines.append(
+        f"**Analysis Status:** `{analysis.get('status')}` "
+        f"(duration: `{analysis.get('duration_seconds')}s`)"
+    )
+    lines.append("")
+    lines.append("**Bull Case:**")
+    lines.append(analysis.get("bull_case", ""))
+    lines.append("")
+    lines.append("**Bear Case:**")
+    lines.append(analysis.get("bear_case", ""))
+    lines.append("")
+
+    # 4. Paper-only signal and invalidation level
+    lines.append("### 4. Paper-Only Signal & Invalidation Level")
+    lines.append("")
+    lines.append(f"- **Signal:** {analysis.get('signal')}")
+    lines.append(f"- **Invalidation Level:** `{analysis.get('invalidation')}`")
+    lines.append("- **Execution Mode:** `PAPER / READ-ONLY` (no live adapter attached)")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def parse_symbols(raw: str) -> list[str]:
+    return [s.strip().upper() for s in raw.split(",") if s.strip()]
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Generate a daily read-only/paper market intelligence brief."
+    )
+    parser.add_argument(
+        "--symbols",
+        type=str,
+        default="RELIANCE",
+        help="Comma-separated NSE symbols (default: RELIANCE)",
+    )
+    parser.add_argument(
+        "--skip-crawl",
+        action="store_true",
+        help="Skip the catalyst_worker discovery/fetch cycle.",
+    )
+    parser.add_argument(
+        "--record-paper",
+        action="store_true",
+        help="Pass clean BUY/SELL signals through RiskCage into paper_positions.",
+    )
+    parser.add_argument(
+        "--require-approval",
+        action="store_true",
+        help="Queue Risk-Cage-approved setups in paper_proposals (PENDING) instead of opening.",
+    )
+    parser.add_argument(
+        "--brain",
+        choices=("auto", "antigravity", "api"),
+        default="auto",
+        help="Reasoning mode: 'auto' picks 'antigravity' when no external LLM key is set.",
+    )
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    load_dotenv(REPO_ROOT / ".env", override=False)
+    args = build_arg_parser().parse_args(argv)
+    symbols = parse_symbols(args.symbols)
+    if not symbols:
+        print("No valid symbols provided.", file=sys.stderr)
+        return 1
+
+    db_dsn = os.environ.get("DB_DSN", DEFAULT_DB_DSN)
+    now_utc = datetime.now(timezone.utc)
+    trade_date = now_utc.strftime("%Y-%m-%d")
+
+    # Step A: Optional catalyst_worker cycle
+    crawl_stats = RunStats()
+    if not args.skip_crawl:
+        candidates = discover_candidates(symbols, db_dsn, crawl_stats)
+        rows = asyncio.run(fetch_candidates(candidates, crawl_stats))
+        persist_rows(db_dsn, rows, crawl_stats)
+
+    # Step B & C: Pull verified DB context + pick brain ('auto' -> antigravity if no API key)
+    selected_brain = args.brain
+    if selected_brain == "auto":
+        selected_brain = "api" if has_llm_api_key() else "antigravity"
+
+    if selected_brain == "antigravity":
+        fin_map = {sym: get_verified_financials(sym, quarters=4) for sym in symbols}
+        cat_map = {sym: get_fresh_catalysts(sym, max_age_hours=72, limit=10) for sym in symbols}
+        les_map = {sym: get_past_lessons(sym, limit=5) for sym in symbols}
+        tech_map = {sym: _compute_symbol_technicals(sym) for sym in symbols}
+        # Rank universe deterministically by normalized momentum score
+        ranked_syms = sorted(
+            [
+                (s, Decimal(t["momentum_score_63d"]))
+                for s, t in tech_map.items()
+                if t.get("momentum_score_63d") is not None
+            ],
+            key=lambda kv: (-kv[1], kv[0]),
+        )
+        for rank_idx, (s, _sc) in enumerate(ranked_syms, 1):
+            tech_map[s]["momentum_rank"] = rank_idx
+        reg = get_current_regime()
+        vix_info = {
+            "regime": reg.regime,
+            "vix_value": str(reg.vix_value) if reg.vix_value is not None else None,
+            "risk_multiplier": str(reg.risk_multiplier),
+            "min_rr": str(reg.min_rr),
+            "source": reg.source,
+            "nsei_regime": _compute_nsei_regime_status(),
+        }
+        packet_path = write_antigravity_context_packet(
+            trade_date=trade_date,
+            symbols=symbols,
+            financials_by_sym=fin_map,
+            catalysts_by_sym=cat_map,
+            lessons_by_sym=les_map,
+            technicals_by_sym=tech_map,
+            vix_info=vix_info,
+        )
+        _deliver(
+            f"[CONTEXT PACKET READY] Antigravity brain packet written for "
+            f"{', '.join(symbols)}: {packet_path.name} "
+            f"(VIX={reg.regime} {reg.vix_value})."
+        )
+        print(f"Context packet written to: {packet_path}")
+        return 0
+
+    ledger = PaperLedger(db_dsn=db_dsn) if args.record_paper else None
+    sections: list[str] = []
+    for sym in symbols:
+        financials = get_verified_financials(sym, quarters=4)
+        catalysts = get_fresh_catalysts(sym, max_age_hours=72, limit=10)
+        analysis = asyncio.run(run_analysis_readonly(sym, trade_date))
+        if ledger is not None and analysis.get("signal_action") in ("BUY", "SELL"):
+            entry = analysis.get("entry_price")
+            stop = analysis.get("stop_loss")
+            target = analysis.get("target_price")
+            if entry is not None and stop is not None and target is not None:
+                from decimal import Decimal
+
+                thesis_payload = {
+                    "trade_date": trade_date,
+                    "signal": analysis["signal"],
+                    "bull_case": analysis["bull_case"],
+                    "bear_case": analysis["bear_case"],
+                }
+                if args.require_approval:
+                    ok, prop_id, msg = enqueue_proposal(
+                        symbol=sym,
+                        side=analysis["signal_action"],
+                        entry_price=Decimal(str(entry)),
+                        stop_loss=Decimal(str(stop)),
+                        target_price=Decimal(str(target)),
+                        thesis_snapshot=thesis_payload,
+                        db_dsn=db_dsn,
+                    )
+                    analysis["paper_ledger"] = (
+                        f"PENDING_APPROVAL (proposal_id={prop_id})"
+                        if ok
+                        else f"REJECTED ({msg})"
+                    )
+                else:
+                    opened = ledger.open_position(
+                        symbol=sym,
+                        side=analysis["signal_action"],
+                        entry_price=Decimal(str(entry)),
+                        stop_loss=Decimal(str(stop)),
+                        target_price=Decimal(str(target)),
+                        thesis_snapshot=thesis_payload,
+                    )
+                    analysis["paper_ledger"] = (
+                        f"APPROVED (position_id={opened.position_id}, qty={opened.decision.qty})"
+                        if opened.decision.approved
+                        else f"REJECTED ({opened.decision.reason})"
+                    )
+        sections.append(render_symbol_section(sym, financials, catalysts, analysis))
+
+    # Step D: Write timestamped Markdown report
+    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    report_path = REPORTS_DIR / f"brief_{trade_date}.md"
+
+    header = [
+        f"# Daily Research Brief — {trade_date}",
+        "",
+        f"- **Generated (UTC):** `{now_utc.isoformat()}`",
+        f"- **Symbols:** {', '.join(symbols)}",
+        "- **Mode:** `PAPER / READ-ONLY` (live order execution disabled)",
+    ]
+    if not args.skip_crawl:
+        header.append(
+            f"- **Catalyst Crawl:** scanned={crawl_stats.rss_scanned}, "
+            f"matches={crawl_stats.watchlist_matches}, "
+            f"skipped={crawl_stats.skipped_existing}, "
+            f"fetched={crawl_stats.fetched_ok}, "
+            f"rejected={crawl_stats.rejected_blocked_or_empty}, "
+            f"inserted={crawl_stats.rows_inserted}"
+        )
+    else:
+        header.append("- **Catalyst Crawl:** skipped (`--skip-crawl`)")
+    header.append("")
+
+    content = "\n".join(header) + "\n" + "\n---\n\n".join(sections)
+    report_path.write_text(content, encoding="utf-8")
+    print(f"Report written to: {report_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

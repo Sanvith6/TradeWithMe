@@ -265,3 +265,24 @@ Thumbs.db
 .env.local
 .env.*.local
 site/
+
+# Local XBRL filings (ingested offline)
+data/xbrl/*.xml
+data/historical/*.csv
+data/historical/*.parquet
+data/kite_instrument_tokens.json
+
+# Scheduler logs & flock files
+logs/*.log
+logs/*.lock
+
+# Automated PostgreSQL backups
+backups/*.sql.gz
+
+# Local MCP config (contains absolute paths)
+.agents/mcp_config.json
+
+# Generated runtime reports
+reports/*.md
+reports/*.json
+reports/*.log

@@ -1,3 +1,5 @@
+> **Paper/Shadow Quant Desk Extensions:** See [README_DESK.md](README_DESK.md) and [SECURITY.md](SECURITY.md) for the isolated `extensions/` stack (deterministic `Decimal` Risk Cage, offline XBRL lake, read-only `kite-cli` wrapper, Antigravity + FastMCP bridge, gap-realistic `^NSEI`-benchmarked WFA, HITL queue, and SEBI 2026 shadow compliance firewall).
+
 <div align="center">
 
 <img src="assets/hero_banner.png" alt="SkopaqTrader AI Platform" style="max-width: 100%; height: auto; object-fit: contain;" />

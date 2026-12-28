@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "skopaq": {
+      "command": "/ABSOLUTE/PATH/TO/skopaqtrader/.venv/bin/python",
+      "args": [
+        "-m",
+        "skopaq.mcp_server"
+      ]
+    },
+    "market_intel": {
+      "command": "/ABSOLUTE/PATH/TO/skopaqtrader/.venv/bin/python",
+      "args": [
+        "extensions/data_mcp_server.py"
+      ]
+    }
+  }
+}
